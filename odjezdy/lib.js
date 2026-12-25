@@ -27,6 +27,8 @@ export function normalise(d, stopNames, now) {
   const live = sameRun && !cancelled && !!d.delay?.is_available && !Number.isNaN(pred);
   return {
     id: `${d.trip.id}|${d.stop.id}|${sched}`, // the trip id alone repeats every day
+    trip: d.trip.id,
+    stopId: d.stop.id,
     t: live ? pred : sched,
     sched,
     live,
@@ -109,9 +111,13 @@ export function status(d) {
   if (d.cancelled) return { text: 'cancelled', tone: 'bad' };
   if (!d.live) return { text: 'timetable', tone: 'none' };
   const m = Math.trunc((d.t - d.sched) / MIN);
-  if (m > 0) return { text: `+${m} min`, tone: m >= 5 ? 'bad' : 'late' };
-  if (m < 0) return { text: `${-m} min early`, tone: 'early' };
-  return { text: 'on time', tone: 'good' };
+  const text = m > 0 ? `+${m} min` : m < 0 ? `${-m} min early` : 'on time';
+  return { text, tone: tone(d.t - d.sched) };
+}
+
+export function tone(delay) {
+  const m = Math.trunc(delay / MIN);
+  return m >= 5 ? 'bad' : m > 0 ? 'late' : m < 0 ? 'early' : 'good';
 }
 
 /** Time left, rounded down so that it never promises more time than there is. */
@@ -122,14 +128,63 @@ export function countdown(ms) {
   return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
 }
 
+// ---- one trip, stop by stop ----
+
+const DAY_S = 86_400;
+const seconds = (hms) => hms.split(':').reduce((sum, x) => sum * 60 + Number(x), 0);
+/** Signed distance between two times of day, the short way round midnight. */
+const around = (s) => ((s % DAY_S) + 1.5 * DAY_S) % DAY_S - DAY_S / 2;
+
+/**
+ * The whole trip as [{seq, name, arr, dep, expArr, expDep, passed, here, mine}], times in ms.
+ *
+ * features: stop_times from Golemio, whose times are bare "HH:MM:SS". They get their date from
+ *   the departure `d` the user tapped, which is one of these stops.
+ * info: the vehicle's state, or null when no vehicle data was found. Then, if `d` is live, its
+ *   delay is applied from the user's stop onwards, which is what the list of departures shows.
+ */
+export function tripStops(features, d, info) {
+  const known = info && info.delay !== null && info.delay !== undefined;
+  const list = features.map((f) => f.properties).sort((a, b) => a.stop_sequence - b.stop_sequence);
+  let prev = null;
+  const unwrap = (hms) => (prev = prev === null ? seconds(hms) : prev + around(seconds(hms) - prev));
+  const rel = list.map((p) => [unwrap(p.arrival_time), unwrap(p.departure_time)]);
+
+  // Same name and nearest time: a line may call at the same stop twice.
+  const mineAt = seconds(clockS(d.sched));
+  const miss = (i) => Math.abs(around(rel[i][1] - mineAt)) + (list[i].stop_name === d.stop ? 0 : DAY_S);
+  let mine = 0;
+  for (let i = 1; i < list.length; i++) if (miss(i) < miss(mine)) mine = i;
+  if (!list.length) return [];
+  const base = d.sched - rel[mine][1] * 1000;
+
+  const last = known ? info.last_stop_sequence : null;
+  const atStop = known && info.state_position === 'at_stop';
+  return list.map((p, i) => {
+    const [arr, dep] = rel[i].map((r) => base + r * 1000);
+    const real = (hms, sched) => (known && hms ? sched + around(seconds(hms) - seconds(clockS(sched))) * 1000 : null);
+    let expArr = real(p.realtime_arrival_time, arr);
+    let expDep = real(p.realtime_departure_time, dep);
+    if (!known && d.live && i >= mine) [expArr, expDep] = [arr + d.t - d.sched, dep + d.t - d.sched];
+    const moving = last !== null && last !== undefined && !/^(before|cancel)/.test(info.state_position || '');
+    const here = moving && atStop && p.stop_sequence === last;
+    return {
+      seq: p.stop_sequence, name: p.stop_name, wheelchair: p.is_wheelchair_accessible ?? null,
+      arr, dep, expArr, expDep, here, passed: moving && p.stop_sequence <= last && !here, mine: i === mine,
+    };
+  });
+}
+
 // ---- Prague time, whatever time zone the phone is in ----
 
 const TZ = 'Europe/Prague';
 const hm = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const hms = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
 const wday = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long' });
 
 export const clock = (ms) => hm.format(ms);
+const clockS = (ms) => hms.format(ms);
 export const day = (ms) => ymd.format(ms);
 /** Value for <input type="datetime-local">. */
 export const toLocalInput = (ms) => `${day(ms)}T${clock(ms)}`;

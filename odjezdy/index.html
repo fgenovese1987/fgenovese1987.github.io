@@ -35,6 +35,12 @@
   <button id="gear" class="icon" aria-label="Settings"></button>
 </footer>
 
+<dialog id="trip" aria-labelledby="trip-head">
+  <div class="sheet-bar"><div id="trip-head"></div><button class="close">Close</button></div>
+  <p id="trip-status"></p>
+  <div id="trip-stops" class="scroll"></div>
+</dialog>
+
 <dialog id="search">
   <div class="sheet-bar"><h2>Add a stop</h2><button class="close">Cancel</button></div>
   <input id="q" type="search" placeholder="Stop name, e.g. Anděl" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">

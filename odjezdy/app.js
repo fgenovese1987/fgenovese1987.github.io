@@ -1,10 +1,10 @@
 import {
-  MIN, HOUR, KIND_NAME, normalise, mergeChunks, groupKey, groupByPlatform, status, countdown,
+  MIN, HOUR, KIND_NAME, normalise, mergeChunks, groupKey, groupByPlatform, status, tone, countdown, tripStops,
   clock, toLocalInput, fromLocalInput, hourLabel, searchStops,
 } from './lib.js';
 import { icon } from './icons.js';
 
-const API = 'https://api.golemio.cz/v2/pid/departureboards';
+const API = 'https://api.golemio.cz';
 const HEAD = 90 * MIN;          // the window that is refreshed continuously
 const STEP = 3 * HOUR;          // how much further each load at the end of the list goes
 const MAX_AHEAD = 48 * HOUR;
@@ -42,6 +42,20 @@ const boardOf = (stop) => {
 
 class ApiError extends Error {}
 
+async function api(path, notFound) {
+  let r;
+  try {
+    r = await fetch(API + path, { headers: { 'X-Access-Token': S.key }, signal: AbortSignal.timeout(15_000) });
+  } catch {
+    throw new ApiError('No connection');
+  }
+  if (r.status === 401 || r.status === 403) throw new ApiError('Golemio rejected the API key. Check it in Settings.');
+  if (r.status === 404) throw new ApiError(notFound);
+  if (r.status === 429) throw new ApiError('Too many requests, retrying shortly');
+  if (!r.ok) throw new ApiError(`Golemio is not responding properly (error ${r.status})`);
+  return r.json();
+}
+
 async function fetchWindow(stop, from, to) {
   const now = Date.now();
   const p = new URLSearchParams({
@@ -51,17 +65,7 @@ async function fetchWindow(stop, from, to) {
     minutesAfter: String(Math.ceil((to - now) / MIN)),
     limit: String(LIMIT),
   });
-  let r;
-  try {
-    r = await fetch(`${API}?${p}`, { headers: { 'X-Access-Token': S.key }, signal: AbortSignal.timeout(15_000) });
-  } catch {
-    throw new ApiError('No connection');
-  }
-  if (r.status === 401 || r.status === 403) throw new ApiError('Golemio rejected the API key. Check it in Settings.');
-  if (r.status === 404) throw new ApiError('Golemio does not know this stop. It may have been renamed; try adding it again.');
-  if (r.status === 429) throw new ApiError('Too many requests, retrying shortly');
-  if (!r.ok) throw new ApiError(`Golemio is not responding properly (error ${r.status})`);
-  const body = await r.json();
+  const body = await api(`/v2/pid/departureboards?${p}`, 'Golemio does not know this stop. It may have been renamed; try adding it again.');
   const names = new Map(body.stops.map((s) => [s.stop_id, s.stop_name]));
   const deps = body.departures.map((d) => normalise(d, names, now)).filter(Boolean);
   // A full response was cut off, so it only covers the time up to its last departure.
@@ -193,7 +197,7 @@ function drawRow(d, { main, later, missed, soon, withPlatform, ownName }) {
     ? [track || (d.platform && `Platform ${d.platform}`), d.stop !== ownName && d.stop].filter(Boolean).join(', ')
     : track;
   const was = moved && h('s', null, clock(d.sched));
-  return h(`div.row${d.cancelled ? '.cancelled' : ''}${missed ? '.missed' : ''}`, { 'data-id': d.id },
+  return h(`button.row${d.cancelled ? '.cancelled' : ''}${missed ? '.missed' : ''}`, { 'data-id': d.id, onclick: () => openTrip(d) },
     h(`span.badge.${badgeClass(d)}`, null, icon(d.kind, '', KIND_NAME[d.kind]), d.line),
     h('div.what', null,
       h('div.to', null, d.to),
@@ -422,6 +426,95 @@ $('when-input').addEventListener('change', (e) => {
 $('now').addEventListener('click', () => jumpTo(null));
 $('status').addEventListener('click', () => refresh());
 
+// ---------- one trip ----------
+
+let T = null;                     // the trip on screen: {d, features, info, vehicle, liveAt, error, placed}
+
+function openTrip(d) {
+  T = { d, features: null, info: null, vehicle: null, liveAt: 0, error: null, placed: false };
+  drawTrip();
+  $('trip').showModal();
+  loadTrip();
+}
+
+async function loadTrip() {
+  const t = T;
+  const now = Date.now();
+  t.d = boardOf(current()).chunks.length ? visibleDepartures(boardOf(current()), now).find((x) => x.id === t.d.id) ?? t.d : t.d;
+  const show = () => { if (t === T) drawTrip(); };
+  const id = encodeURIComponent(t.d.trip);
+  const timetable = t.features ? null : api(`/v2/public/gtfs/trips/${id}?scopes=stop_times`, 'Golemio has no timetable for this trip')
+    .then((r) => { t.features ??= r.stop_times.features; t.error = null; })
+    .catch((e) => { if (!(e instanceof ApiError)) throw e; t.error = e.message; })
+    .then(show);
+  // Without a delay there is no vehicle to ask about.
+  const live = t.d.live || t.vehicle ? (async () => {
+    t.vehicle ??= await findVehicle(t.d, now);
+    if (!t.vehicle) return;
+    const r = await api(`/v2/public/vehiclepositions/${encodeURIComponent(t.vehicle)};gtfsTripId=${id}?scopes=info&scopes=stop_times`, 'not tracked');
+    if (r.gtfs_trip_id !== t.d.trip) return;
+    [t.features, t.info, t.liveAt] = [r.stop_times.features, r, Date.now()];
+  })().catch((e) => { if (!(e instanceof ApiError)) throw e; }).then(show) : null;   // the last known data stays, with its time
+  await Promise.all([timetable, live]);
+}
+
+/** The list of departures does not say which vehicle runs a trip, but this one does. */
+async function findVehicle(d, now) {
+  const m = (d.t - now) / MIN;
+  const p = new URLSearchParams({
+    'stopIds[]': JSON.stringify({ 0: [d.stopId] }),
+    minutesBefore: String(Math.max(-359, Math.min(30, Math.ceil(3 - m)))),
+    minutesAfter: String(Math.max(1, Math.min(360, Math.ceil(m + 3)))),
+    limit: '30',
+  });
+  const r = await api(`/v3/public/departureboards?${p}`, 'not tracked');
+  return r.stop_groups.flatMap((g) => g.departures).find((x) => x.trip.id === d.trip && x.vehicle.id)?.vehicle.id ?? null;
+}
+
+function drawTrip() {
+  const { d, features, info, liveAt, error } = T;
+  const st = status(d);
+  $('trip-head').replaceChildren(
+    h(`span.badge.${badgeClass(d)}`, null, icon(d.kind, '', KIND_NAME[d.kind]), d.line),
+    h('h2', null, d.to));
+  const stops = features ? tripStops(features, d, d.cancelled ? null : info) : [];
+  const expected = stops.some((s) => s.expArr || s.expDep);
+  $('trip-status').replaceChildren(
+    d.live || d.cancelled ? h(`span.status.${st.tone}`, null, `${st.text} `) : '',
+    d.cancelled ? '' : info && expected ? `${Date.now() - liveAt > 90_000 ? 'Last live data from' : 'Live, as of'} ${clock(liveAt)}`
+      : expected ? 'Position not available. Expected times use the current delay.'
+      : 'Not tracked yet, so only the timetable is known.');
+  const list = $('trip-stops');
+  list.className = `scroll${expected ? '' : ' plain'}`;
+  if (!stops.length) return list.replaceChildren(h('p.empty', null, error ?? 'Loading…'));
+
+  const time = (arr, dep, i) => [
+    h('span', null, clock(i ? arr ?? dep : dep ?? arr)),
+    i > 0 && i < stops.length - 1 && arr && dep && clock(arr) !== clock(dep) && h('small', null, `dep ${clock(dep)}`)];
+  const out = [h('div.trip-row.trip-cols', null, h('span'), h('span', null, 'Stop'), h('span', null, 'Timetable'), expected && h('span', null, 'Expected'))];
+  stops.forEach((s, i) => {
+    const exp = s.expArr ?? s.expDep;
+    const late = exp === null ? 0 : s.expArr !== null ? s.expArr - s.arr : s.expDep - s.dep;
+    if (i && stops[i - 1].passed && !s.passed && !s.here) {
+      out.push(h('div.trip-row.vehicle', null, h('span.rail', null, icon(d.kind)), h('span', null, `Now on the way to ${s.name}`)));
+    }
+    out.push(h(`div.trip-row${s.passed ? '.passed' : ''}${s.mine ? '.mine' : ''}${s.here ? '.here' : ''}`, null,
+      h('span.rail', null, s.here ? icon(d.kind) : h('i')),
+      h('span.trip-stop', null, s.name, s.mine && h('small', null, 'your stop'), s.here && h('small', null, 'here now')),
+      h('span.planned', null, time(s.arr, s.dep, i)),
+      expected && h(`span.expected.status.${exp === null ? 'none' : tone(late)}`, null, exp === null ? '–' : time(s.expArr, s.expDep, i))));
+  });
+  if (stops.some((s) => s.passed)) out.push(h('p.hint', null, 'For stops already passed, “Expected” is when the vehicle was really there.'));
+  const y = list.scrollTop;
+  list.replaceChildren(...out);
+  list.scrollTop = y;
+  if (!T.placed && $('trip').open) {
+    T.placed = true;
+    list.querySelector('.mine')?.scrollIntoView({ block: 'center' });
+  }
+}
+$('trip').addEventListener('close', () => { T = null; });
+
 // ---------- adding a stop ----------
 
 let allStops = null;
@@ -526,7 +619,7 @@ setInterval(() => {
   renderStatus();
   if (Date.now() - lastRefresh < REFRESH) return;
   render();                       // countdowns move on even without a connection
-  refresh();
+  refresh().then(() => T && loadTrip());
 }, 1000);
 document.addEventListener('visibilitychange', () => { if (awake()) lastRefresh = 0; });
 
