@@ -1,6 +1,7 @@
 // Keeps the app itself (not departures) on the phone, so it opens instantly and without a signal.
 // Each launch uses the stored copy and renews it in the background: a new version shows on the next launch.
 const CACHE = 'odjezdy';
+// VERSION 2. Raise it with every change to the files below: a changed sw.js makes phones renew them all together.
 const FILES = ['./', 'style.css', 'app.js', 'lib.js', 'icons.js', 'stops.json', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {

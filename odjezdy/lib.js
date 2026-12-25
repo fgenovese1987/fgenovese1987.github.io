@@ -136,7 +136,7 @@ const seconds = (hms) => hms.split(':').reduce((sum, x) => sum * 60 + Number(x),
 const around = (s) => ((s % DAY_S) + 1.5 * DAY_S) % DAY_S - DAY_S / 2;
 
 /**
- * The whole trip as [{seq, name, arr, dep, expArr, expDep, passed, here, mine}], times in ms.
+ * The whole trip as [{seq, name, arr, dep, expArr, expDep, passed, here, mine, at}], times in ms, at = [lon, lat].
  *
  * features: stop_times from Golemio, whose times are bare "HH:MM:SS". They get their date from
  *   the departure `d` the user tapped, which is one of these stops.
@@ -145,7 +145,7 @@ const around = (s) => ((s % DAY_S) + 1.5 * DAY_S) % DAY_S - DAY_S / 2;
  */
 export function tripStops(features, d, info) {
   const known = info && info.delay !== null && info.delay !== undefined;
-  const list = features.map((f) => f.properties).sort((a, b) => a.stop_sequence - b.stop_sequence);
+  const list = features.map((f) => ({ ...f.properties, at: f.geometry?.coordinates ?? null })).sort((a, b) => a.stop_sequence - b.stop_sequence);
   let prev = null;
   const unwrap = (hms) => (prev = prev === null ? seconds(hms) : prev + around(seconds(hms) - prev));
   const rel = list.map((p) => [unwrap(p.arrival_time), unwrap(p.departure_time)]);
@@ -169,10 +169,39 @@ export function tripStops(features, d, info) {
     const moving = last !== null && last !== undefined && !/^(before|cancel)/.test(info.state_position || '');
     const here = moving && atStop && p.stop_sequence === last;
     return {
-      seq: p.stop_sequence, name: p.stop_name, wheelchair: p.is_wheelchair_accessible ?? null,
+      seq: p.stop_sequence, name: p.stop_name, at: p.at,
       arr, dep, expArr, expDep, here, passed: moving && p.stop_sequence <= last && !here, mine: i === mine,
     };
   });
+}
+
+/**
+ * When the vehicle brings you to stop `seq` of a trip: {at, expected}, or null if it does not:
+ * the trip is cancelled, the stop is not after yours, or the vehicle has already been there.
+ */
+export function arrival(stops, seq, cancelled) {
+  const mine = stops.findIndex((s) => s.mine);
+  const i = stops.findIndex((s) => s.seq === seq);
+  if (cancelled || i <= mine || stops[i].passed || stops[i].here) return null;
+  const s = stops[i];
+  const exp = s.expArr ?? s.expDep;
+  return { at: exp ?? s.arr, expected: exp !== null };
+}
+
+/**
+ * The number under which departures of a trip's stop are listed; null if that is not certain.
+ * data = stops.json: names in `near` are settled by position, all others belong to one stop only.
+ */
+export function findNode({ stops, near = [] }, name, at) {
+  const same = near.filter((s) => s[0] === name);
+  if (same.length) {
+    if (!at) return null;
+    const metres = ([, , lat, lon]) => Math.hypot((lat - at[1]) * 111_200, (lon - at[0]) * 71_500);   // at 50° north
+    const best = same.reduce((a, b) => (metres(b) < metres(a) ? b : a));
+    return metres(best) < 1500 ? best[1] : null;
+  }
+  const nodes = new Set(stops.filter((s) => s[0] === name).map((s) => s[2]));
+  return nodes.size === 1 ? [...nodes][0] : null;
 }
 
 // ---- Prague time, whatever time zone the phone is in ----

@@ -22,7 +22,7 @@
 <header>
   <h1 id="title">Odjezdy</h1>
   <div class="bar">
-    <button id="status" aria-label="Refresh"></button>
+    <button id="status" class="fresh" aria-label="Refresh"></button>
     <label id="when" class="pill" hidden><span id="when-text">Now</span><input id="when-input" type="datetime-local" aria-label="Show departures from"></label>
     <button id="now" class="pill accent" hidden>Now</button>
   </div>
@@ -35,10 +35,12 @@
   <button id="gear" class="icon" aria-label="Settings"></button>
 </footer>
 
-<dialog id="trip" aria-labelledby="trip-head">
-  <div class="sheet-bar"><div id="trip-head"></div><button class="close">Close</button></div>
-  <p id="trip-status"></p>
-  <div id="trip-stops" class="scroll"></div>
+<dialog id="sheet" aria-labelledby="sheet-head">
+  <div class="sheet-bar"><button id="back" aria-label="Back">‹</button><div id="sheet-head"></div><button class="close">Close</button></div>
+  <p id="sheet-line"></p>
+  <div id="sheet-bar"><button id="sheet-status" class="fresh" aria-label="Refresh"></button><button id="sheet-add">Add to my stops</button><nav id="sheet-pick" aria-label="Show departures"></nav></div>
+  <nav id="sheet-chips" aria-label="Platforms"></nav>
+  <div id="sheet-body"></div>
 </dialog>
 
 <dialog id="search">

@@ -1,5 +1,6 @@
 import {
   MIN, HOUR, KIND_NAME, normalise, mergeChunks, groupKey, groupByPlatform, status, tone, countdown, tripStops,
+  arrival, findNode,
   clock, toLocalInput, fromLocalInput, hourLabel, searchStops,
 } from './lib.js';
 import { icon } from './icons.js';
@@ -14,7 +15,6 @@ const LIMIT = 1000;             // the API maximum
 const PREVIEW = 4;              // departures per platform in the overview
 
 const $ = (id) => document.getElementById(id);
-const list = $('list');
 
 // ---------- settings kept on the phone ----------
 
@@ -30,12 +30,32 @@ const S = {
   active: load('active', 0),
   from: null,                   // null = now, otherwise the chosen time in ms
 };
-const boards = new Map();       // node -> {chunks, infotexts, error, busy}
-
-const current = () => S.stops[S.active];
+const boards = new Map();       // node -> board
+const newBoard = () => ({ chunks: [], infotexts: [], error: null, busy: null });
 const boardOf = (stop) => {
-  if (!boards.has(stop.node)) boards.set(stop.node, { chunks: [], infotexts: [], error: null, busy: null });
+  if (!boards.has(stop.node)) boards.set(stop.node, newBoard());
   return boards.get(stop.node);
+};
+
+const watch = (el, viewOf) => new IntersectionObserver((entries) => {
+  if (entries.at(-1).isIntersecting) loadMore(viewOf());
+}, { root: el, rootMargin: '600px' });
+const newRows = () => ({
+  // Now on screen, and what the drawing in progress will put there. Rows are reused while nothing in them changes.
+  rows: new Map(), nextRows: new Map(),       // departure id -> {sig, el}
+  hours: new Map(), nextHours: new Map(),     // hour label -> {el, body}
+});
+/**
+ * A view is a place that lists one stop's departures: `main`, or a stop opened from a trip.
+ * arrive: list only what leaves after this time, when a trip brings the user there; null = from S.from or now.
+ */
+const main = {
+  ...newRows(),
+  list: $('list'), chips: $('chips'), status: $('status'), arrive: null,
+  observer: watch($('list'), () => main),
+  draw: () => render(),
+  get stop() { return S.stops[S.active]; },
+  get board() { return this.stop && boardOf(this.stop); },
 };
 
 // ---------- data ----------
@@ -73,19 +93,17 @@ async function fetchWindow(stop, from, to) {
   return { chunk: { from, to, at: now, deps }, infotexts: body.infotexts || [] };
 }
 
-const startTime = () => S.from ?? Date.now() - MIN;
+const startTime = (v) => (v.arrive > Date.now() ? v.arrive : S.from ?? Date.now() - MIN);
 const loadedUntil = (b) => Math.max(...b.chunks.map((c) => c.to));
 
-/** One request at a time per stop; `work` receives the board and adds to it. */
-function run(stop, work) {
-  const b = boardOf(stop);
+/** One request at a time per board; `work` returns what to add to it. */
+function run(v, work) {
+  const b = v.board;
   if (b.busy || !S.key) return b.busy ?? Promise.resolve();
-  const from = S.from;
   b.busy = (async () => {
     try {
-      const { chunk, infotexts, replaces } = await work(b);
-      if (from !== S.from) return;              // the user jumped to another time meanwhile
-      b.chunks = b.chunks.filter((c) => c !== replaces && c.to > startTime());
+      const { chunk, infotexts, replaces } = await work();
+      b.chunks = b.chunks.filter((c) => c !== replaces && c.to > startTime(v));
       b.chunks.push(chunk);
       if (infotexts) b.infotexts = infotexts;
       b.error = null;
@@ -94,36 +112,36 @@ function run(stop, work) {
       b.error = e.message;
     } finally {
       b.busy = null;
-      if (stop === current()) render();
+      if (v.board === b) v.draw();              // otherwise the user went to another tab or time meanwhile
     }
   })();
-  renderStatus();
+  renderStatus(v);
   return b.busy;
 }
 
 const isHead = (c) => c.head;
 let lastRefresh = 0;
-async function refresh(stop = current()) {
-  if (!stop) return;
+async function refresh(v) {
   lastRefresh = Date.now();
-  await run(stop, async (b) => {
-    const from = startTime();
+  const { stop, board: b } = v;
+  if (!b || !stop.node) return;
+  await run(v, async () => {
+    const from = startTime(v);
     const r = await fetchWindow(stop, from, from + HEAD);
     r.chunk.head = true;
     return { ...r, replaces: b.chunks.find(isHead) };
   });
   // Later windows change slowly: renew at most one of them per round.
-  const old = boardOf(stop).chunks.find((c) => !isHead(c) && Date.now() - c.at > FAR_REFRESH);
-  if (old && !boardOf(stop).error) {
-    await run(stop, async () => ({ chunk: (await fetchWindow(stop, Math.max(old.from, startTime()), old.to)).chunk, replaces: old }));
+  const old = b.chunks.find((c) => !isHead(c) && Date.now() - c.at > FAR_REFRESH);
+  if (old && !b.error && v.board === b) {
+    await run(v, async () => ({ chunk: (await fetchWindow(stop, Math.max(old.from, startTime(v)), old.to)).chunk, replaces: old }));
   }
 }
 
-function loadMore() {
-  const stop = current();
-  const b = stop && boardOf(stop);
-  if (!b || b.busy || b.error || !b.chunks.length || loadedUntil(b) - startTime() >= MAX_AHEAD) return;
-  run(stop, async () => {
+function loadMore(v) {
+  const { stop, board: b } = v ?? {};
+  if (!b || b.busy || b.error || !b.chunks.length || loadedUntil(b) - startTime(v) >= MAX_AHEAD) return;
+  run(v, async () => {
     const from = loadedUntil(b) - 3 * MIN;      // overlap, because windows are cut at whole minutes
     return { chunk: (await fetchWindow(stop, from, from + STEP)).chunk };
   });
@@ -171,33 +189,34 @@ function sync(parent, wanted) {
   }
 }
 
-// What is on screen, and what the drawing in progress will put there. Rows are reused while nothing in them changes.
-let rows = new Map();             // departure id -> {sig, el}
-let nextRows = new Map();
-let hours = new Map();            // hour label -> {el, body}
-let nextHours = new Map();
-function row(d, now, { withPlatform, ownName }) {
+function row(v, d, now, { withPlatform, ownName }) {
   const left = d.t - now;
-  const missed = left < (current().walk || 0) * MIN;
-  const main = left >= HOUR ? clock(d.t)
+  const missed = left < (v.stop.walk || 0) * MIN;
+  // After a ride the waiting time matters, not the time from now.
+  const riding = !!v.arrive && d.trip === v.trip.d.trip && Math.abs(d.t - v.arrive) < HOUR;
+  const soon = left < HOUR && !v.arrive;
+  const main = !soon ? clock(d.t)
     : d.cancelled ? '–' : d.atStop && left < MIN ? 'at stop' : countdown(left);
-  const later = left >= HOUR && left < 3 * HOUR ? `in ${countdown(left)}` : '';
-  const sig = JSON.stringify([d, main, later, missed, withPlatform, ownName]);
-  let r = rows.get(d.id);
-  if (r?.sig !== sig) r = { sig, el: drawRow(d, { main, later, missed, soon: left < HOUR, withPlatform, ownName }) };
-  nextRows.set(d.id, r);
+  const later = v.arrive ? (d.cancelled || riding ? '' : `${countdown(d.t - v.arrive)} wait`)
+    : left >= HOUR && left < 3 * HOUR ? `in ${countdown(left)}` : '';
+  const sig = JSON.stringify([d, main, later, missed, riding, withPlatform, ownName]);
+  let r = v.rows.get(d.id);
+  if (r?.sig !== sig) r = { sig, el: drawRow(v, d, { main, later, missed, soon, riding, withPlatform, ownName }) };
+  v.nextRows.set(d.id, r);
   return r.el;
 }
 
-function drawRow(d, { main, later, missed, soon, withPlatform, ownName }) {
+function drawRow(v, d, { main, later, missed, soon, riding, withPlatform, ownName }) {
   const st = status(d);
   const moved = d.live && clock(d.t) !== clock(d.sched);
   const track = d.kind === 'train' && d.platform ? `Track ${d.platform}` : '';
-  const where = withPlatform
-    ? [track || (d.platform && `Platform ${d.platform}`), d.stop !== ownName && d.stop].filter(Boolean).join(', ')
-    : track;
+  const where = [
+    riding && 'the one you are on',
+    track || (withPlatform && d.platform && `Platform ${d.platform}`),
+    withPlatform && d.stop !== ownName && d.stop,
+  ].filter(Boolean).join(', ');
   const was = moved && h('s', null, clock(d.sched));
-  return h(`button.row${d.cancelled ? '.cancelled' : ''}${missed ? '.missed' : ''}`, { 'data-id': d.id, onclick: () => openTrip(d) },
+  return h(`button.row${d.cancelled ? '.cancelled' : ''}${missed ? '.missed' : ''}`, { 'data-id': d.id, onclick: () => openTrip(d, v) },
     h(`span.badge.${badgeClass(d)}`, null, icon(d.kind, '', KIND_NAME[d.kind]), d.line),
     h('div.what', null,
       h('div.to', null, d.to),
@@ -213,91 +232,91 @@ const sectionLabel = (g) =>
     : g.kinds[0] === 'metro' ? `Metro ${[...new Set(g.deps.map((d) => d.line))].join('/')}, platform ${g.platform || '?'}`
     : g.platform ? `Platform ${g.platform}` : 'Platform not given';
 
-function visibleDepartures(b, now) {
-  return mergeChunks(b.chunks).filter((d) => (S.from ? d.t >= S.from : d.t >= now - 30_000 || (d.atStop && d.t >= now - 2 * MIN)));
+function visibleDepartures(v, now) {
+  // The minute of arrival counts in full: the prediction is not good to the second.
+  const from = v.arrive > now ? Math.floor(v.arrive / MIN) * MIN : S.from;
+  return mergeChunks(v.board.chunks).filter((d) => (from ? d.t >= from : d.t >= now - 30_000 || (d.atStop && d.t >= now - 2 * MIN)));
 }
-
-const observer = new IntersectionObserver((entries) => {
-  if (entries.at(-1).isIntersecting) loadMore();
-}, { root: list, rootMargin: '600px' });
 
 function render() {
   renderTabs();
-  renderStatus();
-  const stop = current();
+  renderStatus(main);
+  const { stop, list } = main;
   $('title').textContent = stop?.name ?? 'Odjezdy';
   $('when').hidden = !stop || !S.key;
   $('when-text').textContent = S.from ? hourLabel(S.from, Date.now()).replace(/\d\d:00$/, clock(S.from)) : 'Pick a time';
   $('now').hidden = !S.from;
   fillPicker();
-  observer.disconnect();
+  if (S.key && stop) return drawBoard(main);
+  main.observer.disconnect();
+  main.chips.replaceChildren();
+  list.replaceChildren(welcome());
+}
 
-  if (!S.key || !stop) {
-    $('chips').replaceChildren();
-    list.replaceChildren(welcome());
-    return;
-  }
-
+function drawBoard(v) {
+  const { stop, board: b, list } = v;
   const now = Date.now();
-  const b = boardOf(stop);
-  const deps = visibleDepartures(b, now);
+  const deps = visibleDepartures(v, now);
   const groups = groupByPlatform(deps, stop.name);
   const view = stop.view ?? 'platforms';
-  renderChips(stop, groups, view);
+  renderChips(v, groups, view);
 
-  const keep = anchor();
-  nextRows = new Map();
-  nextHours = new Map();
+  const keep = anchor(list);
+  v.observer.disconnect();
+  v.nextRows = new Map();
+  v.nextHours = new Map();
   const out = infoBanner(b);
   if (!b.chunks.length) {
     out.push(b.error ? h('p.empty', null, b.error) : h('p.empty', null, 'Loading…'));
   } else if (view === 'platforms') {
-    drawOverview(out, stop, groups, now, b);
+    drawOverview(v, out, groups, now);
   } else {
-    drawTimeline(out, stop, view === 'time' ? deps : deps.filter((d) => groupKey(d) === view.key), now, b, view);
+    drawTimeline(v, out, view === 'time' ? deps : deps.filter((d) => groupKey(d) === view.key), now, view);
   }
   sync(list, out);
-  rows = nextRows;
-  hours = nextHours;
-  restore(keep);
+  v.rows = v.nextRows;
+  v.hours = v.nextHours;
+  restore(list, keep);
   const end = list.querySelector('.sentinel');
-  if (end) observer.observe(end);
+  if (end) v.observer.observe(end);
 }
 
-function drawOverview(out, stop, groups, now, b) {
-  if (!groups.length) out.push(h('p.empty', null, `No departures until ${clock(loadedUntil(b))}. “By time” shows what comes later.`));
+function drawOverview(v, out, groups, now) {
+  const { stop } = v;
+  if (!groups.length) out.push(h('p.empty', null, `No departures until ${clock(loadedUntil(v.board))}. “By time” shows what comes later.`));
   let lastStop = stop.name;
   for (const g of groups) {
     if (g.stop !== lastStop) out.push(h('h2.other-stop', null, (lastStop = g.stop)));
-    const open = () => setView({ key: g.key, label: sectionLabel(g), kind: g.kinds[0] });
+    const open = () => setView(v, { key: g.key, label: sectionLabel(g), kind: g.kinds[0] });
     out.push(h('section', null,
       h('button.head', { onclick: open },
         h('span.kinds', null, g.kinds.map((k) => icon(k, '', KIND_NAME[k]))),
         h('span.head-text', null, h('b', null, sectionLabel(g)), h('small', null, `→ ${g.towards.join(', ')}`)),
         h('span.all', null, 'All ›')),
-      g.deps.slice(0, PREVIEW).map((d) => row(d, now, { ownName: stop.name }))));
+      g.deps.slice(0, PREVIEW).map((d) => row(v, d, now, { ownName: stop.name }))));
   }
 }
 
-function drawTimeline(out, stop, deps, now, b, view) {
+function drawTimeline(v, out, deps, now, view) {
   const byHour = new Map();
   for (const d of deps) {
     const label = hourLabel(d.t, now);
     if (!byHour.has(label)) byHour.set(label, []);
-    byHour.get(label).push(row(d, now, { withPlatform: view === 'time', ownName: stop.name }));
+    byHour.get(label).push(row(v, d, now, { withPlatform: view === 'time', ownName: v.stop.name }));
   }
   for (const [label, its] of byHour) {
-    let s = hours.get(label);
+    let s = v.hours.get(label);
     if (!s) {
       const body = h('div');
       s = { body, el: h('section', null, h('div.hour', null, label), body) };
     }
-    nextHours.set(label, s);
+    v.nextHours.set(label, s);
     sync(s.body, its);
     out.push(s.el);
   }
+  const b = v.board;
   const until = loadedUntil(b);
-  const done = until - startTime() >= MAX_AHEAD;
+  const done = until - startTime(v) >= MAX_AHEAD;
   out.push(h(`p.empty${done ? '' : '.sentinel'}`, null,
     done ? 'End of the 48-hour window' : b.error ? b.error : `Loading departures after ${clock(until)}…`));
 }
@@ -310,7 +329,7 @@ function infoBanner(b) {
 const openInfos = new Set();
 
 /** Rows above the one being read disappear as vehicles leave; keep that row where it is. */
-function anchor() {
+function anchor(list) {
   if (list.scrollTop < 5) return null;
   const top = list.getBoundingClientRect().top;
   for (const r of list.querySelectorAll('.row')) {
@@ -319,35 +338,35 @@ function anchor() {
   }
   return null;
 }
-function restore(a) {
+function restore(list, a) {
   if (!a) return;
   const r = list.querySelector(`[data-id="${CSS.escape(a.id)}"]`);
   if (r) list.scrollTop += r.getBoundingClientRect().top - list.getBoundingClientRect().top - a.y;
 }
 
-function renderChips(stop, groups, view) {
+function renderChips(v, groups, view) {
+  const { stop, chips: bar } = v;
   const chip = (label, on, onclick, kind) =>
     h(`button.chip${on ? '.on' : ''}`, { onclick, 'aria-pressed': String(on) }, kind && icon(kind), label);
   const short = (g) => (g.kinds[0] === 'train' ? 'Trains' : g.platform || '?') + (g.stop === stop.name ? '' : ` ${g.stop}`);
   const chips = [
-    chip('Platforms', view === 'platforms', () => setView('platforms')),
-    chip('By time', view === 'time', () => setView('time')),
-    ...groups.map((g) => chip(short(g), view.key === g.key, () => setView({ key: g.key, label: sectionLabel(g), kind: g.kinds[0] }), g.kinds[0])),
+    chip('Platforms', view === 'platforms', () => setView(v, 'platforms')),
+    chip('By time', view === 'time', () => setView(v, 'time')),
+    ...groups.map((g) => chip(short(g), view.key === g.key, () => setView(v, { key: g.key, label: sectionLabel(g), kind: g.kinds[0] }), g.kinds[0])),
   ];
   // A chosen platform stays selectable even while nothing departs from it, e.g. metro at night.
   if (view.key && !groups.some((g) => g.key === view.key)) chips.push(chip(view.label, true, () => {}, view.kind));
-  const bar = $('chips');
   const x = bar.scrollLeft;
   bar.replaceChildren(...chips);
   bar.scrollLeft = x;
 }
 
-function setView(view) {
-  current().view = view;
+function setView(v, view) {
+  v.stop.view = view;
   save();
-  list.scrollTop = 0;
-  render();
-  document.querySelector('.chip.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
+  v.list.scrollTop = 0;
+  v.draw();
+  v.chips.querySelector('.chip.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
 }
 
 function renderTabs() {
@@ -355,18 +374,17 @@ function renderTabs() {
     h(`button.tab${i === S.active ? '.on' : ''}`, { onclick: () => activate(i), 'aria-pressed': String(i === S.active) }, s.name)));
 }
 
-function renderStatus() {
-  const stop = current();
-  const el = $('status');
-  if (!stop || !S.key) return el.replaceChildren();
-  const b = boardOf(stop);
+function renderStatus(v) {
+  if (v !== main && v !== top()) return;        // the stop is further down in the sheet
+  const { board: b, status: el } = v;
+  if (!b || !S.key) return el.replaceChildren();
   const head = b.chunks.find(isHead);
   const age = head ? Math.round((Date.now() - head.at) / 1000) : 0;
   const stale = !!b.error || age > 90;
   const text = !head ? (b.error ? 'Tap to retry' : 'Loading…')
     : stale ? `${b.error || 'Not updated recently'}. Data from ${clock(head.at)}, tap to retry`
     : age < 3 ? 'Updated just now' : `Updated ${age} s ago`;
-  el.className = stale ? 'stale' : '';
+  el.className = `fresh${stale ? ' stale' : ''}`;
   el.replaceChildren(h(`span.dot${b.busy ? '.busy' : ''}`), text);
 }
 
@@ -391,18 +409,18 @@ function welcome() {
 function activate(i) {
   S.active = Math.max(0, Math.min(i, S.stops.length - 1));
   save();
-  list.scrollTop = 0;
+  main.list.scrollTop = 0;
   render();
   document.querySelector('.tab.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
-  refresh();
+  refresh(main);
 }
 
 function jumpTo(ms) {
   S.from = ms;
   boards.clear();
-  list.scrollTop = 0;
+  main.list.scrollTop = 0;
   render();
-  refresh();
+  refresh(main);
 }
 
 function fillPicker() {
@@ -424,24 +442,81 @@ $('when-input').addEventListener('change', (e) => {
   }, 400);
 });
 $('now').addEventListener('click', () => jumpTo(null));
-$('status').addEventListener('click', () => refresh());
+main.status.addEventListener('click', () => refresh(main));
+
+// ---------- the sheet: a trip, a stop on it, a trip from there, ... ----------
+
+const sheet = [];                 // what was opened, each from the one before; the last is on screen
+const top = () => sheet.at(-1);
+const sheetBody = $('sheet-body');
+const sheetObserver = watch(sheetBody, top);
+
+function push(v) {
+  if (top()) top().scroll = sheetBody.scrollTop;
+  sheet.push(v);
+  sheetBody.scrollTop = 0;
+  if (!$('sheet').open) $('sheet').showModal();
+  v.draw();
+}
+
+function back() {
+  if (sheet.length < 2) return $('sheet').close();
+  sheet.pop();
+  top().draw();
+  sheetBody.scrollTop = top().scroll;
+  refreshAll();
+}
+$('back').addEventListener('click', back);
+$('sheet').addEventListener('cancel', (e) => { e.preventDefault(); back(); });   // Escape, or Android's back gesture
+$('sheet').addEventListener('close', () => {
+  sheet.length = 0;
+  sheetObserver.disconnect();
+  sheetBody.replaceChildren();
+  render();
+  refreshAll();
+});
+
+/** The parts above the list; those that only a stop has are hidden for a trip. */
+function drawSheet(v, title, ...line) {
+  $('back').hidden = sheet.length < 2;
+  $('sheet-head').replaceChildren(...title);
+  $('sheet-line').replaceChildren(...line.filter(Boolean));
+  $('sheet-bar').hidden = $('sheet-chips').hidden = v.kind !== 'stop';
+  sheetBody.className = `scroll of-${v.kind}`;
+  sheetObserver.disconnect();
+}
+
+const badge = (d) => h(`span.badge.${badgeClass(d)}`, null, icon(d.kind, '', KIND_NAME[d.kind]), d.line);
+
+/** Renew what is on screen, and nothing else. */
+function refreshAll() {
+  lastRefresh = Date.now();
+  const v = top();
+  if (!v) return refresh(main);
+  if (v.kind === 'trip') return refreshTrip(v);
+  refresh(v);
+  if (v.trip && arrivalAt(v)) refreshTrip(v.trip);     // the list starts when that vehicle arrives
+}
 
 // ---------- one trip ----------
 
-let T = null;                     // the trip on screen: {d, features, info, vehicle, liveAt, error, placed}
-
-function openTrip(d) {
-  T = { d, features: null, info: null, vehicle: null, liveAt: 0, error: null, placed: false };
-  drawTrip();
-  $('trip').showModal();
-  loadTrip();
+/** `from` is the view in which the user tapped the departure `d`. */
+function openTrip(d, from) {
+  const t = {
+    kind: 'trip', d, from, features: null, info: null, vehicle: null, liveAt: 0, error: null, placed: false, scroll: 0,
+    draw: () => drawTrip(t),
+  };
+  push(t);
+  loadTrip(t);
+  loadStops().catch(() => {});    // so that a stop opens without delay
 }
 
-async function loadTrip() {
-  const t = T;
+const refreshTrip = (t) => refresh(t.from).then(() => loadTrip(t));
+
+async function loadTrip(t) {
   const now = Date.now();
-  t.d = boardOf(current()).chunks.length ? visibleDepartures(boardOf(current()), now).find((x) => x.id === t.d.id) ?? t.d : t.d;
-  const show = () => { if (t === T) drawTrip(); };
+  t.d = mergeChunks(t.from.board.chunks).find((x) => x.id === t.d.id) ?? t.d;
+  const show = () => { if (top() === t || top()?.trip === t) top().draw(); };
   const id = encodeURIComponent(t.d.trip);
   const timetable = t.features ? null : api(`/v2/public/gtfs/trips/${id}?scopes=stop_times`, 'Golemio has no timetable for this trip')
     .then((r) => { t.features ??= r.stop_times.features; t.error = null; })
@@ -471,22 +546,20 @@ async function findVehicle(d, now) {
   return r.stop_groups.flatMap((g) => g.departures).find((x) => x.trip.id === d.trip && x.vehicle.id)?.vehicle.id ?? null;
 }
 
-function drawTrip() {
-  const { d, features, info, liveAt, error } = T;
+const stopsOf = ({ features, d, info }) => (features ? tripStops(features, d, d.cancelled ? null : info) : []);
+
+function drawTrip(t) {
+  const { d, info, liveAt, error } = t;
   const st = status(d);
-  $('trip-head').replaceChildren(
-    h(`span.badge.${badgeClass(d)}`, null, icon(d.kind, '', KIND_NAME[d.kind]), d.line),
-    h('h2', null, d.to));
-  const stops = features ? tripStops(features, d, d.cancelled ? null : info) : [];
+  const stops = stopsOf(t);
   const expected = stops.some((s) => s.expArr || s.expDep);
-  $('trip-status').replaceChildren(
+  drawSheet(t, [badge(d), h('h2', null, d.to)],
     d.live || d.cancelled ? h(`span.status.${st.tone}`, null, `${st.text} `) : '',
     d.cancelled ? '' : info && expected ? `${Date.now() - liveAt > 90_000 ? 'Last live data from' : 'Live, as of'} ${clock(liveAt)}`
       : expected ? 'Position not available. Expected times use the current delay.'
       : 'Not tracked yet, so only the timetable is known.');
-  const list = $('trip-stops');
-  list.className = `scroll${expected ? '' : ' plain'}`;
-  if (!stops.length) return list.replaceChildren(h('p.empty', null, error ?? 'Loading…'));
+  if (!expected) sheetBody.classList.add('plain');
+  if (!stops.length) return sheetBody.replaceChildren(h('p.empty', null, error ?? 'Loading…'));
 
   const time = (arr, dep, i) => [
     h('span', null, clock(i ? arr ?? dep : dep ?? arr)),
@@ -498,26 +571,83 @@ function drawTrip() {
     if (i && stops[i - 1].passed && !s.passed && !s.here) {
       out.push(h('div.trip-row.vehicle', null, h('span.rail', null, icon(d.kind)), h('span', null, `Now on the way to ${s.name}`)));
     }
-    out.push(h(`div.trip-row${s.passed ? '.passed' : ''}${s.mine ? '.mine' : ''}${s.here ? '.here' : ''}`, null,
+    out.push(h(`button.trip-row${s.passed ? '.passed' : ''}${s.mine ? '.mine' : ''}${s.here ? '.here' : ''}`, { onclick: () => openStop(s, t) },
       h('span.rail', null, s.here ? icon(d.kind) : h('i')),
       h('span.trip-stop', null, s.name, s.mine && h('small', null, 'your stop'), s.here && h('small', null, 'here now')),
       h('span.planned', null, time(s.arr, s.dep, i)),
       expected && h(`span.expected.status.${exp === null ? 'none' : tone(late)}`, null, exp === null ? '–' : time(s.expArr, s.expDep, i))));
   });
   if (stops.some((s) => s.passed)) out.push(h('p.hint', null, 'For stops already passed, “Expected” is when the vehicle was really there.'));
-  const y = list.scrollTop;
-  list.replaceChildren(...out);
-  list.scrollTop = y;
-  if (!T.placed && $('trip').open) {
-    T.placed = true;
-    list.querySelector('.mine')?.scrollIntoView({ block: 'center' });
+  const y = sheetBody.scrollTop;
+  sheetBody.replaceChildren(...out);
+  sheetBody.scrollTop = y;
+  if (!t.placed) {
+    t.placed = true;
+    sheetBody.querySelector('.mine')?.scrollIntoView({ block: 'center' });
   }
 }
-$('trip').addEventListener('close', () => { T = null; });
+
+// ---------- departures from a stop of a trip ----------
+
+const arrivalAt = (v) => arrival(stopsOf(v.trip), v.seq, v.trip.d.cancelled);
+
+async function openStop({ seq, name, at }, trip) {
+  const v = {
+    ...newRows(),
+    kind: 'stop', trip, seq, scroll: 0,
+    stop: { node: null, name, view: 'platforms' }, board: newBoard(), arrive: null, onArrival: true,
+    list: sheetBody, chips: $('sheet-chips'), status: $('sheet-status'), observer: sheetObserver,
+    draw: () => { if (top() === v) drawStop(v); },
+  };
+  push(v);
+  try {
+    v.stop.node = findNode(await loadStops(), name, at);
+    if (!v.stop.node) v.board.error = 'Departures from this stop are not available: its name is not in the app’s list of stops.';
+  } catch {
+    v.board.error = 'The list of stops could not be loaded. Go back and try again.';
+  }
+  v.draw();
+  refresh(v);
+}
+
+function drawStop(v) {
+  const { d, info, liveAt } = v.trip;
+  const a = arrivalAt(v);
+  const ahead = !!a && a.at > Date.now();
+  v.arrive = ahead && v.onArrival ? a.at : null;
+  const old = info && Date.now() - liveAt > 90_000;
+  drawSheet(v, [h('h2', null, v.stop.name)],
+    ahead && badge(d),
+    ahead && h('span', null, 'gets you here at ', h('b', null, clock(a.at)),
+      !a.expected ? ' by timetable' : old ? `, as expected at ${clock(liveAt)}` : ', expected'));
+  const pick = (label, on) => h(`button.chip${v.onArrival === on ? '.on' : ''}`, {
+    'aria-pressed': String(v.onArrival === on),
+    onclick: () => { v.onArrival = on; v.board = newBoard(); sheetBody.scrollTop = 0; v.draw(); refresh(v); },
+  }, label);
+  const saved = S.stops.some((s) => s.node === v.stop.node && s.name === v.stop.name);
+  $('sheet-pick').replaceChildren(...ahead
+    ? [pick('After you arrive', true), pick(S.from ? `From ${clock(S.from)}` : 'From now', false)] : []);
+  $('sheet-add').hidden = $('sheet-status').hidden = !v.stop.node;
+  $('sheet-add').disabled = saved;
+  $('sheet-add').textContent = saved ? 'In my stops' : 'Add to my stops';
+  renderStatus(v);
+  drawBoard(v);
+}
+$('sheet-status').addEventListener('click', () => refreshAll());
+$('sheet-add').addEventListener('click', () => {
+  keepStop(top().stop.node, top().stop.name);
+  save();
+  render();
+  top().draw();
+});
 
 // ---------- adding a stop ----------
 
-let allStops = null;
+let allStops = null;              // stops.json
+async function loadStops() {
+  return (allStops ??= await (await fetch('stops.json')).json());
+}
+
 async function openSearch() {
   $('q').value = '';
   $('results').replaceChildren();
@@ -525,7 +655,7 @@ async function openSearch() {
   $('q').focus();
   if (allStops) return;
   try {
-    allStops = (await (await fetch('stops.json')).json()).stops;
+    await loadStops();
     showResults();
   } catch {
     $('results').replaceChildren(h('p.empty', null, 'The list of stops could not be loaded. Check the connection and try again.'));
@@ -536,7 +666,7 @@ const LETTER = { M: 'metro', T: 'tram', O: 'trolleybus', B: 'bus', R: 'train', F
 function showResults() {
   if (!allStops) return;
   const q = $('q').value;
-  const hits = searchStops(allStops, q);
+  const hits = searchStops(allStops.stops, q);
   $('results').replaceChildren(...hits.map((s) => {
     const [name, town, node, kinds] = s;
     return h('button.result', { onclick: () => addStop(node, name) },
@@ -546,11 +676,15 @@ function showResults() {
   if (!hits.length && q.trim()) $('results').append(h('p.empty', null, 'No stop with that name.'));
 }
 
+/** Its place among the tabs; a new one goes to the end. */
+function keepStop(node, name) {
+  const i = S.stops.findIndex((s) => s.node === node && s.name === name);
+  return i >= 0 ? i : S.stops.push({ node, name, walk: 0, view: 'platforms' }) - 1;
+}
+
 function addStop(node, name) {
   $('search').close();
-  let i = S.stops.findIndex((s) => s.node === node && s.name === name);
-  if (i < 0) i = S.stops.push({ node, name, walk: 0, view: 'platforms' }) - 1;
-  activate(i);
+  activate(keepStop(node, name));
 }
 
 // ---------- settings ----------
@@ -590,7 +724,7 @@ $('settings').addEventListener('close', () => {
   S.key = key;
   save();
   render();
-  refresh();
+  refresh(main);
 });
 for (const d of document.querySelectorAll('dialog')) d.querySelector('.close').addEventListener('click', () => d.close());
 
@@ -616,10 +750,11 @@ $('q').addEventListener('input', showResults);
 const awake = () => document.visibilityState === 'visible';
 setInterval(() => {
   if (!awake()) return;
-  renderStatus();
+  const v = top() ?? main;
+  if (v.status) renderStatus(v);
   if (Date.now() - lastRefresh < REFRESH) return;
-  render();                       // countdowns move on even without a connection
-  refresh().then(() => T && loadTrip());
+  v.draw();                       // countdowns move on even without a connection
+  refreshAll();
 }, 1000);
 document.addEventListener('visibilitychange', () => { if (awake()) lastRefresh = 0; });
 
