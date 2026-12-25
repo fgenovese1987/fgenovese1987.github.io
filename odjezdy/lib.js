@@ -1,0 +1,173 @@
+// Pure logic, no DOM: everything here is covered by test/lib.test.mjs.
+
+export const MIN = 60_000;
+export const HOUR = 60 * MIN;
+
+// GTFS route_type -> kind. RANK is the order in which platforms are listed.
+const KIND = { 0: 'tram', 1: 'metro', 2: 'train', 3: 'bus', 4: 'ferry', 7: 'funicular', 11: 'trolleybus' };
+export const RANK = ['metro', 'tram', 'trolleybus', 'bus', 'funicular', 'ferry', 'train', 'other'];
+export const KIND_NAME = {
+  metro: 'Metro', tram: 'Tram', trolleybus: 'Trolleybus', bus: 'Bus',
+  funicular: 'Funicular', ferry: 'Ferry', train: 'Train', other: 'Other',
+};
+
+/**
+ * API departure -> the flat record the app uses; null if it has no departure time.
+ *
+ * The API joins live vehicle data by trip id alone, not by date, so tomorrow's run of a trip
+ * can carry today's delay. No PID trip lasts 12 hours, so live data on a departure
+ * further away than that belongs to another day and is dropped.
+ */
+export function normalise(d, stopNames, now) {
+  const sched = Date.parse(d.departure_timestamp?.scheduled);
+  if (Number.isNaN(sched)) return null;
+  const pred = Date.parse(d.departure_timestamp?.predicted);
+  const sameRun = sched - now < 12 * HOUR;
+  const cancelled = sameRun && !!d.trip.is_canceled;
+  const live = sameRun && !cancelled && !!d.delay?.is_available && !Number.isNaN(pred);
+  return {
+    id: `${d.trip.id}|${d.stop.id}|${sched}`, // the trip id alone repeats every day
+    t: live ? pred : sched,
+    sched,
+    live,
+    cancelled,
+    atStop: live && !!d.trip.is_at_stop,
+    line: d.route.short_name || d.trip.short_name || '?',
+    kind: KIND[d.route.type] ?? 'other',
+    night: !!d.route.is_night,
+    substitute: !!d.route.is_substitute_transport,
+    to: d.trip.headsign || '',
+    platform: d.stop.platform_code || '',
+    stop: stopNames.get(d.stop.id) || '',
+    wheelchair: !!d.trip.is_wheelchair_accessible,
+    ac: sameRun ? d.trip.is_air_conditioned ?? null : null, // null = not known (yet)
+  };
+}
+
+/**
+ * Merge time windows fetched at different moments. The freshest window is authoritative
+ * for its whole range: an older window's departure inside that range which the
+ * fresher one does not list has left or moved, so it is dropped.
+ * The API rounds windows to whole minutes, hence the one-minute margin.
+ */
+export function mergeChunks(chunks) {
+  const byAge = [...chunks].sort((a, b) => b.at - a.at);
+  const seen = new Set();
+  const out = [];
+  byAge.forEach((c, i) => {
+    for (const d of c.deps) {
+      if (seen.has(d.id)) continue;
+      if (byAge.slice(0, i).some((f) => d.t >= f.from + MIN && d.t <= f.to - MIN)) continue;
+      seen.add(d.id);
+      out.push(d);
+    }
+  });
+  return out.sort((a, b) => a.t - b.t || a.line.localeCompare(b.line, 'cs', { numeric: true }));
+}
+
+/**
+ * Which section a departure belongs to. Metro and trains never share a section with street stops,
+ * even if the platform codes coincide. All trains of a station form one section,
+ * because the track is often announced only shortly before departure.
+ */
+export function groupKey(d) {
+  if (d.kind === 'train') return `train|${d.stop}|`;
+  return `${d.kind === 'metro' ? 'metro' : 'street'}|${d.stop}|${d.platform}`;
+}
+
+/** Sections ordered: the stop the user picked first, then by vehicle type, then by platform code. */
+export function groupByPlatform(deps, ownName) {
+  const groups = new Map();
+  for (const d of deps) {
+    const key = groupKey(d);
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { key, stop: d.stop, platform: d.kind === 'train' ? '' : d.platform, deps: [], kinds: [] }));
+    g.deps.push(d);
+    if (!g.kinds.includes(d.kind)) g.kinds.push(d.kind);
+  }
+  const list = [...groups.values()];
+  for (const g of list) {
+    g.kinds.sort((a, b) => RANK.indexOf(a) - RANK.indexOf(b));
+    g.towards = topHeadsigns(g.deps);
+  }
+  const other = (g) => (g.stop === ownName ? 0 : 1);
+  return list.sort((a, b) =>
+    other(a) - other(b) ||
+    a.stop.localeCompare(b.stop, 'cs') ||
+    RANK.indexOf(a.kinds[0]) - RANK.indexOf(b.kinds[0]) ||
+    a.platform.localeCompare(b.platform, 'cs', { numeric: true }));
+}
+
+function topHeadsigns(deps, n = 2) {
+  const count = new Map();
+  for (const d of deps) count.set(d.to, (count.get(d.to) || 0) + 1);
+  return [...count].sort((a, b) => b[1] - a[1]).slice(0, n).map(([h]) => h);
+}
+
+/** {text, tone} describing how the vehicle runs against the timetable. */
+export function status(d) {
+  if (d.cancelled) return { text: 'cancelled', tone: 'bad' };
+  if (!d.live) return { text: 'timetable', tone: 'none' };
+  const m = Math.trunc((d.t - d.sched) / MIN);
+  if (m > 0) return { text: `+${m} min`, tone: m >= 5 ? 'bad' : 'late' };
+  if (m < 0) return { text: `${-m} min early`, tone: 'early' };
+  return { text: 'on time', tone: 'good' };
+}
+
+/** Time left, rounded down so that it never promises more time than there is. */
+export function countdown(ms) {
+  const m = Math.floor(ms / MIN);
+  if (m < 1) return '<1 min';
+  if (m < 60) return `${m} min`;
+  return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
+}
+
+// ---- Prague time, whatever time zone the phone is in ----
+
+const TZ = 'Europe/Prague';
+const hm = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+const wday = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long' });
+
+export const clock = (ms) => hm.format(ms);
+export const day = (ms) => ymd.format(ms);
+/** Value for <input type="datetime-local">. */
+export const toLocalInput = (ms) => `${day(ms)}T${clock(ms)}`;
+
+/** Inverse of toLocalInput: reads "YYYY-MM-DDTHH:MM" as Prague wall-clock time. */
+export function fromLocalInput(s) {
+  const asUtc = Date.parse(`${s.slice(0, 16)}Z`);
+  let ms = asUtc;
+  // The offset depends on the instant itself, so a second pass is needed around DST changes.
+  for (let i = 0; i < 2; i++) ms = asUtc - (Date.parse(`${toLocalInput(ms)}Z`) - Math.floor(ms / MIN) * MIN);
+  return ms;
+}
+
+export function hourLabel(ms, now) {
+  const h = `${clock(ms).slice(0, 2)}:00`;
+  if (day(ms) === day(now)) return h;
+  return `${day(ms) === day(now + 24 * HOUR) ? 'Tomorrow' : wday.format(ms)} ${h}`;
+}
+
+// ---- stop search ----
+
+export const fold = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+/** stops: [name, town, node, kinds]. Every typed word must start a word of the name or the town, or the query must start the name with spaces ignored. */
+export function searchStops(stops, query, limit = 40) {
+  const q = fold(query);
+  if (!q) return [];
+  const words = q.split(' ');
+  const joined = words.join('');    // "ip pavlova" must find "I. P. Pavlova"
+  const hits = [];
+  for (const s of stops) {
+    const name = (s.f ??= fold(s[0]));
+    const all = ` ${name} ${(s.ft ??= fold(s[1]))}`;
+    const run = name.replaceAll(' ', '').startsWith(joined);
+    if (!run && !words.every((w) => all.includes(` ${w}`))) continue;
+    // exact name, then name prefix, then the rest; Prague and rail-served stops first within each
+    const score = (name === q ? 0 : run ? 10 : 20) + (s[1] ? 5 : 0) - (/[MR]/.test(s[3]) ? 3 : 0) - (s[3].includes('T') ? 1 : 0);
+    hits.push([score, s]);
+  }
+  return hits.sort((a, b) => a[0] - b[0] || a[1][0].localeCompare(b[1][0], 'cs')).slice(0, limit).map((h) => h[1]);
+}

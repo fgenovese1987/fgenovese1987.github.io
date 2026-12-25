@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Odjezdy</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.golemio.cz; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Odjezdy">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1 id="title">Odjezdy</h1>
+  <div class="bar">
+    <button id="status" aria-label="Refresh"></button>
+    <label id="when" class="pill" hidden><span id="when-text">Now</span><input id="when-input" type="datetime-local" aria-label="Show departures from"></label>
+    <button id="now" class="pill accent" hidden>Now</button>
+  </div>
+  <nav id="chips" aria-label="Platforms"></nav>
+</header>
+<main id="list"></main>
+<footer>
+  <nav id="tabs" aria-label="My stops"></nav>
+  <button id="add" class="icon" aria-label="Add a stop"></button>
+  <button id="gear" class="icon" aria-label="Settings"></button>
+</footer>
+
+<dialog id="search">
+  <div class="sheet-bar"><h2>Add a stop</h2><button class="close">Cancel</button></div>
+  <input id="q" type="search" placeholder="Stop name, e.g. Anděl" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+  <div id="results"></div>
+</dialog>
+
+<dialog id="settings">
+  <div class="sheet-bar"><h2>Settings</h2><button class="close">Done</button></div>
+  <div class="scroll">
+    <h3>My stops</h3>
+    <div id="stops"></div>
+    <p class="hint">Walk = minutes you need to reach the stop. Departures you can no longer catch are dimmed. 0 turns this off.</p>
+    <h3>Golemio API key</h3>
+    <input id="key" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your key here">
+    <p class="hint">Free, from <a href="https://api.golemio.cz/api-keys" target="_blank" rel="noopener">api.golemio.cz/api-keys</a>. It is stored on this phone only and sent only to Golemio.</p>
+    <h3>Symbols</h3>
+    <dl id="legend"></dl>
+    <p class="hint">Data: <a href="https://pid.cz/o-systemu/opendata/" target="_blank" rel="noopener">ROPID / PID</a> (CC BY 4.0, stop list shortened) and <a href="https://golemio.cz" target="_blank" rel="noopener">Golemio</a>. Predicted times are the timetable plus the vehicle’s current delay; they do not forecast traffic ahead.</p>
+  </div>
+</dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>
